@@ -18,14 +18,17 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
 
+	extv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -107,6 +110,32 @@ func (r *MCPLifecycleOperatorReconciler) reconcileStorageMigration(
 	// C1: already succeeded - steady state, skip all migration.k8s.io API calls.
 	if storageMigrationSettled(cr) {
 		return ctrl.Result{}
+	}
+	// The SVM resource version selects the API endpoint to rewrite through; it
+	// does not select the storage encoding. Wait until the CRD actually stores
+	// MCPServers as v1 before creating a durable v1 success marker.
+	crd := &extv1.CustomResourceDefinition{}
+	if err := r.Get(ctx, types.NamespacedName{Name: "mcpservers.mcp.x-k8s.io"}, crd); err != nil {
+		if k8serr.IsNotFound(err) {
+			cm.MarkFalse(v1alpha1.ConditionMCPServerStorageMigrated, reasonStorageMigrationPending,
+				"MCPServer CRD is not installed yet; waiting to migrate stored objects to v1")
+		} else {
+			cm.MarkFalse(v1alpha1.ConditionMCPServerStorageMigrated, reasonStorageMigrationFailed,
+				fmt.Sprintf("Checking MCPServer storage version: %v", err))
+		}
+		return ctrl.Result{RequeueAfter: storageMigrationRequeueDelay}
+	}
+	storageV1 := false
+	for _, version := range crd.Spec.Versions {
+		if version.Name == "v1" && version.Storage {
+			storageV1 = true
+			break
+		}
+	}
+	if !storageV1 {
+		cm.MarkFalse(v1alpha1.ConditionMCPServerStorageMigrated, reasonStorageMigrationPending,
+			"MCPServer CRD does not store objects as v1 yet; waiting to migrate")
+		return ctrl.Result{RequeueAfter: storageMigrationRequeueDelay}
 	}
 
 	// C2: the migration.k8s.io API is not served (migrator absent). The dynamic
@@ -283,15 +312,29 @@ func (r *MCPLifecycleOperatorReconciler) deleteStorageMigrationByName(ctx contex
 		Delete(ctx, name, metav1.DeleteOptions{})
 }
 
-// deleteStorageMigrationsOnRemoval cleans up both generations. Normal
-// reconciliation and failed-migration retries operate only on the v1 object.
-func (r *MCPLifecycleOperatorReconciler) deleteStorageMigrationsOnRemoval(ctx context.Context) error {
+// deleteStorageMigrationsOnRemoval cleans up both generations when owned by
+// this CR. An admin-applied migration with the same name is left intact.
+// Normal reconciliation and failed-migration retries operate only on v1.
+func (r *MCPLifecycleOperatorReconciler) deleteStorageMigrationsOnRemoval(ctx context.Context, cr *v1alpha1.MCPLifecycleOperator) error {
+	var errs []error
 	for _, name := range []string{storageMigrationName, legacyStorageMigrationName} {
+		obj, err := r.DynamicClient.Resource(storageVersionMigrationGVR).Get(ctx, name, metav1.GetOptions{})
+		if k8serr.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("getting %s: %w", name, err))
+			continue
+		}
+		owner := metav1.GetControllerOf(obj)
+		if owner == nil || owner.UID != cr.UID {
+			continue
+		}
 		if err := r.deleteStorageMigrationByName(ctx, name); err != nil && !k8serr.IsNotFound(err) {
-			return fmt.Errorf("deleting %s: %w", name, err)
+			errs = append(errs, fmt.Errorf("deleting %s: %w", name, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // storageMigrationAttempt reads the attempt counter this operator stamped on the
