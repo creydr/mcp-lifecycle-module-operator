@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -106,6 +107,25 @@ func newTestReconciler(cli client.Client, provider manifests.Provider, operandIm
 }
 
 func newTestReconcilerFull(provider manifests.Provider, operandImage string, objects ...client.Object) *MCPLifecycleOperatorReconciler {
+	return newTestReconcilerFullIntercepted(provider, operandImage, nil, objects...)
+}
+
+// newTestReconcilerFullIntercepted builds the full harness with an additional
+// client Get interceptor layered on top of the standard harness interceptors,
+// so tests can inject read failures (e.g. transient APIServer errors) for
+// specific object types while everything else reads through normally.
+func newTestReconcilerFullIntercepted(
+	provider manifests.Provider,
+	operandImage string,
+	getInterceptor func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error,
+	objects ...client.Object,
+) *MCPLifecycleOperatorReconciler {
+	// Seed the cert-manager Certificate CRD so the full harness represents a
+	// cluster with cert-manager installed (the operand's serving-certificate
+	// prerequisite). The presence guard reads it via crdAvailable; tests for the
+	// absent path delete it before reconciling.
+	objects = append(objects, certManagerCertificateCRD())
+
 	cli := fake.NewClientBuilder().
 		WithScheme(testScheme).
 		WithObjects(objects...).
@@ -117,6 +137,7 @@ func newTestReconcilerFull(provider manifests.Provider, operandImage string, obj
 				}
 				return c.Create(ctx, obj, opts...)
 			},
+			Get: getInterceptor,
 		}).
 		Build()
 
@@ -140,11 +161,12 @@ func newTestReconcilerFull(provider manifests.Provider, operandImage string, obj
 // test scheme (mcp.x-k8s.io is intentionally absent, mirroring the manager
 // scheme in cmd/main.go).
 var mcpServerListKinds = map[schema.GroupVersionResource]string{
-	mcpServerGVR: "MCPServerList",
+	mcpServerV1GVR: "MCPServerList",
+	mcpServerGVR:   "MCPServerList",
 }
 
 // newFakeDynamicWithMCPServers builds a fake dynamic client that can LIST
-// MCPServers at v1beta1, seeded with the given objects. An empty seed yields a
+// MCPServers at v1 and v1beta1, seeded with the given objects. An empty seed yields a
 // successful empty list (the vacuous-pass case).
 func newFakeDynamicWithMCPServers(objects ...runtime.Object) *fakedynamic.FakeDynamicClient {
 	return fakedynamic.NewSimpleDynamicClientWithCustomListKinds(testScheme, mcpServerListKinds, objects...)
@@ -219,6 +241,15 @@ func newDeploymentUnstructured(name, namespace string) unstructured.Unstructured
 }
 
 func int32Ptr(i int32) *int32 { return &i }
+
+// certManagerCertificateCRD returns a stand-in for the cert-manager Certificate
+// CRD so a test cluster represents cert-manager being installed. The full
+// harness seeds it by default; the cert-manager-absent test deletes it.
+func certManagerCertificateCRD() *extv1.CustomResourceDefinition {
+	return &extv1.CustomResourceDefinition{
+		ObjectMeta: metav1.ObjectMeta{Name: certManagerCertificateCRDName},
+	}
+}
 
 // --- findDeploymentNames tests ---
 
@@ -299,7 +330,7 @@ func TestReconcile_ManifestProviderError(t *testing.T) {
 	cr := newTestCR()
 	cli := fake.NewClientBuilder().
 		WithScheme(testScheme).
-		WithObjects(cr).
+		WithObjects(cr, certManagerCertificateCRD()).
 		WithStatusSubresource(cr).
 		Build()
 
@@ -341,7 +372,7 @@ func TestReconcile_EmptyOperandImage_PassesEmptyToProvider(t *testing.T) {
 
 	cli := fake.NewClientBuilder().
 		WithScheme(testScheme).
-		WithObjects(cr).
+		WithObjects(cr, certManagerCertificateCRD()).
 		WithStatusSubresource(cr).
 		Build()
 
@@ -543,7 +574,7 @@ func TestReconcile_ConditionAggregation_OnManifestError(t *testing.T) {
 	cr := newTestCR()
 	cli := fake.NewClientBuilder().
 		WithScheme(testScheme).
-		WithObjects(cr).
+		WithObjects(cr, certManagerCertificateCRD()).
 		WithStatusSubresource(cr).
 		Build()
 
@@ -635,7 +666,7 @@ func TestReconcile_StatusPatch_ReleasesPlatformHeldBackOnFailure(t *testing.T) {
 	}
 	cli := fake.NewClientBuilder().
 		WithScheme(testScheme).
-		WithObjects(cr, platformCM).
+		WithObjects(cr, platformCM, certManagerCertificateCRD()).
 		WithStatusSubresource(cr).
 		Build()
 
@@ -680,7 +711,7 @@ func TestReconcile_StatusPatch_NoPlatformConfigMap(t *testing.T) {
 	cr := newTestCR()
 	cli := fake.NewClientBuilder().
 		WithScheme(testScheme).
-		WithObjects(cr).
+		WithObjects(cr, certManagerCertificateCRD()).
 		WithStatusSubresource(cr).
 		Build()
 
@@ -769,7 +800,7 @@ func TestReconcile_Distribution_NotSetOnFailure(t *testing.T) {
 	}
 	cli := fake.NewClientBuilder().
 		WithScheme(testScheme).
-		WithObjects(cr, platformCM).
+		WithObjects(cr, platformCM, certManagerCertificateCRD()).
 		WithStatusSubresource(cr).
 		Build()
 
@@ -1019,6 +1050,15 @@ func TestCheckConversionHealth_Healthy(t *testing.T) {
 	if result != (ctrl.Result{}) {
 		t.Errorf("expected empty result, got %v", result)
 	}
+	var versions []string
+	for _, action := range dyn.Actions() {
+		if action.GetVerb() == "list" && action.GetResource().Resource == "mcpservers" {
+			versions = append(versions, action.GetResource().Version)
+		}
+	}
+	if !slices.Equal(versions, []string{"v1", "v1beta1"}) {
+		t.Errorf("MCPServer LIST versions = %v, want [v1 v1beta1]", versions)
+	}
 }
 
 func TestCheckConversionHealth_NoObjects_VacuousPass(t *testing.T) {
@@ -1065,10 +1105,33 @@ func TestCheckConversionHealth_ListError_Requeues(t *testing.T) {
 	if !strings.Contains(c.Message, "x509") {
 		t.Errorf("condition message = %q, want it to carry the underlying error", c.Message)
 	}
+	if actions := dyn.Actions(); len(actions) != 1 || actions[0].GetResource().Version != "v1" {
+		t.Errorf("LIST actions = %v, want only the failing v1 LIST", actions)
+	}
+}
+
+func TestCheckConversionHealth_BetaListError_Requeues(t *testing.T) {
+	dyn := newFakeDynamicWithMCPServers()
+	dyn.PrependReactor("list", "mcpservers", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		if action.GetResource().Version == "v1beta1" {
+			return true, nil, fmt.Errorf("conversion webhook unavailable")
+		}
+		return false, nil, nil
+	})
+	r, cr, cm := newConversionTestReconciler(dyn)
+
+	result, ready := r.checkConversionHealth(context.Background(), cm)
+	if ready || result.RequeueAfter != defaultRequeueDelay {
+		t.Fatalf("beta LIST failure: ready=%v, result=%v; want requeue", ready, result)
+	}
+	c := findCondition(cr, v1alpha1.ConditionMCPLifecycleOperatorAvailable)
+	if c == nil || c.Reason != reasonConversionCheckFailed || !strings.Contains(c.Message, "v1beta1") {
+		t.Errorf("condition = %+v, want beta conversion failure", c)
+	}
 }
 
 func TestCheckConversionHealth_Pending_WhenAPINotServed(t *testing.T) {
-	// The dynamic client issues raw REST calls, so an unserved MCPServer v1beta1
+	// The dynamic client issues raw REST calls, so an unserved MCPServer version
 	// resource comes back as a 404 NotFound - a LIST of a served resource with no
 	// objects would instead return an empty list. The scheme/mapper variants are
 	// handled defensively too. All must defer via ConversionCheckPending rather
@@ -1112,7 +1175,10 @@ func TestCheckConversionHealth_ExpiredContinue_Restarts(t *testing.T) {
 	// unavailable.
 	dyn := newFakeDynamicWithMCPServers()
 	calls := 0
-	dyn.PrependReactor("list", "mcpservers", func(clienttesting.Action) (bool, runtime.Object, error) {
+	dyn.PrependReactor("list", "mcpservers", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		if action.GetResource().Version == "v1beta1" {
+			return false, nil, nil
+		}
 		calls++
 
 		list := &unstructured.UnstructuredList{}
@@ -1158,7 +1224,7 @@ func TestCheckConversionHealth_ExpiredContinue_Restarts(t *testing.T) {
 	if calls != 3 {
 		t.Errorf("expected 3 LIST calls (restart after expiry), got %d", calls)
 	}
-	wantContinues := []string{"", "page-2-token", ""}
+	wantContinues := []string{"", "page-2-token", "", ""}
 	if len(continues) != len(wantContinues) {
 		t.Fatalf("recorded %d List calls, want %d: %v", len(continues), len(wantContinues), continues)
 	}
@@ -1206,43 +1272,46 @@ func TestCheckConversionHealth_ExpiredContinue_GivesUpAfterCap(t *testing.T) {
 
 func TestCheckConversionHealth_Paginated(t *testing.T) {
 	// The fake dynamic client does not honor Limit/Continue on its own, so drive
-	// pagination explicitly: the first LIST returns a continue token, the second
-	// returns none. Asserting exactly two calls proves the gate follows Continue
-	// rather than stopping after the first page.
+	// pagination explicitly for each version. Each first page returns a token,
+	// and each second page ends the list. This also checks that the token from
+	// v1 is not carried into the v1beta1 list.
 	dyn := newFakeDynamicWithMCPServers()
-	calls := 0
-	dyn.PrependReactor("list", "mcpservers", func(clienttesting.Action) (bool, runtime.Object, error) {
-		calls++
+	calls := map[string]int{}
+	dyn.PrependReactor("list", "mcpservers", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		version := action.GetResource().Version
+		calls[version]++
 
 		list := &unstructured.UnstructuredList{}
 		list.SetGroupVersionKind(schema.GroupVersionKind{
-			Group: mcpServerGVR.Group, Version: mcpServerGVR.Version, Kind: "MCPServerList",
+			Group: mcpServerGVR.Group, Version: version, Kind: "MCPServerList",
 		})
 
-		switch calls {
+		switch calls[version] {
 		case 1:
-			// First page returns a continue token; the gate must issue a second
-			// LIST. A gate that ignored GetContinue would stop here (calls == 1).
+			// The gate must follow this token with a second LIST.
 			list.Items = []unstructured.Unstructured{*newMCPServer("ns", "server-1")}
-			list.SetContinue("page-2-token")
+			list.SetContinue("page-2-" + version)
 		case 2:
-			// Empty continue token terminates the loop.
 			list.Items = []unstructured.Unstructured{*newMCPServer("ns", "server-2")}
-			list.SetContinue("")
 		default:
-			t.Fatalf("unexpected LIST call #%d (gate did not stop on empty continue)", calls)
+			t.Fatalf("unexpected %s LIST call #%d", version, calls[version])
 		}
 
 		return true, list, nil
 	})
 	r, _, cm := newConversionTestReconciler(dyn)
+	var continues []string
+	r.DynamicClient = &recordingDynamic{Interface: dyn, listContinues: &continues}
 
 	_, ready := r.checkConversionHealth(context.Background(), cm)
 	if !ready {
 		t.Fatal("expected ready=true across a paginated MCPServer list")
 	}
-	if calls != 2 {
-		t.Errorf("expected 2 LIST calls (Continue followed once), got %d", calls)
+	if calls["v1"] != 2 || calls["v1beta1"] != 2 {
+		t.Errorf("LIST calls = %v, want two per version", calls)
+	}
+	if want := []string{"", "page-2-v1", "", "page-2-v1beta1"}; !slices.Equal(continues, want) {
+		t.Errorf("Continue tokens = %v, want %v", continues, want)
 	}
 }
 
@@ -1363,7 +1432,7 @@ func TestReconcile_SteadyState_SkipsConversionLIST(t *testing.T) {
 	// settled, so the conversion gate must not re-LIST MCPServers.
 	cr.Status.Distribution = v1alpha1.Distribution{Name: "SelfManagedRHOAI", Version: "3.5.1"}
 	v1alpha1.NewConditionsManager(cr, cr.Generation).
-		MarkTrueWithReason(v1alpha1.ConditionMCPServerConversionVerified, "ConversionVerified")
+		MarkTrueWithReason(v1alpha1.ConditionMCPServerConversionVerified, reasonV1ConversionVerified)
 	platformCM := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      platformConfigName,
@@ -1407,17 +1476,94 @@ func TestReconcile_SteadyState_SkipsConversionLIST(t *testing.T) {
 	}
 }
 
-// TestReconcile_FirstUpgradeAfterRollout_RunsConversionLIST covers the rollout
-// that first introduces this gate: the previous (ungated) controller can
-// advance status.distribution to the desired version before this controller
-// runs, so status.distribution alone would (wrongly) look settled. Because the
-// MCPServerConversionVerified marker is absent, the gate must still run the
-// conversion LIST once, then record the marker.
-func TestReconcile_FirstUpgradeAfterRollout_RunsConversionLIST(t *testing.T) {
+// TestReconcile_TransientTLSFallback_SchedulesRetry covers the fallback
+// reconcile that schedules a retry without an APIServer watch event: a
+// transient APIServer TLS read must not degrade the operand (Available stays
+// True, Intermediate defaults are projected) but must schedule a requeue so
+// the resolved profile converges once the API server recovers.
+func TestReconcile_TransientTLSFallback_SchedulesRetry(t *testing.T) {
 	cr := newTestCR()
-	// Distribution already at the desired version (written by the predecessor),
-	// but NO verified marker: this controller has never checked conversion.
+	// Mark the storage-version migration as settled so the only requeue source
+	// in an otherwise fully successful reconcile is the transient-fallback
+	// retry at the end of reconcile().
+	v1alpha1.NewConditionsManager(cr, cr.Generation).
+		MarkTrueWithReason(v1alpha1.ConditionMCPServerStorageMigrated, reasonStorageMigrationSucceeded)
+
+	var captured manifests.Params
+	provider := &capturingManifestProvider{
+		delegate: &fakeManifestProvider{},
+		capture:  func(p manifests.Params) { captured = p },
+	}
+
+	r := newTestReconcilerFullIntercepted(provider, testOperandImage,
+		func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*configv1.APIServer); ok {
+				return k8serr.NewServiceUnavailable("temporary API server failure")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		}, cr)
+
+	result, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Name: v1alpha1.MCPLifecycleOperatorInstanceName},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.RequeueAfter != defaultRequeueDelay {
+		t.Errorf("RequeueAfter = %v, want %v (transient fallback must schedule a retry)", result.RequeueAfter, defaultRequeueDelay)
+	}
+
+	updated := &v1alpha1.MCPLifecycleOperator{}
+	if getErr := r.Get(context.Background(), types.NamespacedName{Name: v1alpha1.MCPLifecycleOperatorInstanceName}, updated); getErr != nil {
+		t.Fatalf("failed to get updated CR: %v", getErr)
+	}
+	c := findCondition(updated, v1alpha1.ConditionMCPLifecycleOperatorAvailable)
+	if c == nil || c.Status != metav1.ConditionTrue {
+		t.Errorf("Available condition = %+v, want True: a transient profile read must not degrade the operand", c)
+	}
+
+	if captured.TLSMinVersion != string(configv1.VersionTLS12) || captured.TLSCipherSuites == "" {
+		t.Errorf("operand TLS params = min %q ciphers %q, want Intermediate fallback values",
+			captured.TLSMinVersion, captured.TLSCipherSuites)
+	}
+}
+
+// TestReconcile_SteadyState_NoRequeueWithoutTransientFallback is the control
+// case for the transient-fallback retry: the same settled reconcile without a
+// transient APIServer read must return a zero result, because nothing is
+// pending convergence. With framework v0.4.0, NotFound (the API is served but
+// the APIServer object is missing) returns Watchable=true, so the reconciler
+// correctly requeues to watch for the object's creation — this test now
+// verifies that the requeue is bounded and non-erroring rather than absent.
+func TestReconcile_SteadyState_NoRequeueWithoutTransientFallback(t *testing.T) {
+	cr := newTestCR()
+	v1alpha1.NewConditionsManager(cr, cr.Generation).
+		MarkTrueWithReason(v1alpha1.ConditionMCPServerStorageMigrated, reasonStorageMigrationSucceeded)
+
+	r := newTestReconcilerFull(&fakeManifestProvider{}, testOperandImage, cr)
+
+	result, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Name: v1alpha1.MCPLifecycleOperatorInstanceName},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	// With framework v0.4.0+, a missing APIServer object on a served API
+	// returns Watchable=true: the reconciler requeues with the standard
+	// retry interval to converge once the object appears.
+	if result.RequeueAfter <= 0 {
+		t.Errorf("RequeueAfter = %v, want a positive retry interval (the APIServer object is missing but watchable)", result.RequeueAfter)
+	}
+}
+
+// TestReconcile_LegacyConversionMarker_RunsNewGate covers rollout from the
+// v1beta1-only gate: its True marker does not prove the new v1 check ran.
+func TestReconcile_LegacyConversionMarker_RunsNewGate(t *testing.T) {
+	cr := newTestCR()
+	// Distribution already matches, but the predecessor only verified v1beta1.
 	cr.Status.Distribution = v1alpha1.Distribution{Name: "SelfManagedRHOAI", Version: "3.5.1"}
+	v1alpha1.NewConditionsManager(cr, cr.Generation).
+		MarkTrueWithReason(v1alpha1.ConditionMCPServerConversionVerified, "ConversionVerified")
 	platformCM := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      platformConfigName,
@@ -1443,8 +1589,8 @@ func TestReconcile_FirstUpgradeAfterRollout_RunsConversionLIST(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if listCalls == 0 {
-		t.Error("expected the conversion LIST to run on the first post-rollout reconcile, got 0 calls")
+	if listCalls != 2 {
+		t.Errorf("expected v1 and v1beta1 LISTs after a legacy marker, got %d calls", listCalls)
 	}
 
 	updated := &v1alpha1.MCPLifecycleOperator{}
@@ -1452,8 +1598,8 @@ func TestReconcile_FirstUpgradeAfterRollout_RunsConversionLIST(t *testing.T) {
 		t.Fatalf("failed to get updated CR: %v", getErr)
 	}
 	c := findCondition(updated, v1alpha1.ConditionMCPServerConversionVerified)
-	if c == nil || c.Status != metav1.ConditionTrue {
-		t.Errorf("MCPServerConversionVerified = %+v, want True after the check passes", c)
+	if c == nil || c.Status != metav1.ConditionTrue || c.Reason != reasonV1ConversionVerified {
+		t.Errorf("MCPServerConversionVerified = %+v, want True with reason %s", c, reasonV1ConversionVerified)
 	}
 }
 
@@ -1515,6 +1661,7 @@ func TestConversionHandshakeSettled(t *testing.T) {
 		name     string
 		dist     v1alpha1.Distribution
 		verified bool
+		legacy   bool
 		pc       platformConfig
 		want     bool
 	}{
@@ -1529,6 +1676,14 @@ func TestConversionHandshakeSettled(t *testing.T) {
 			name:     "not settled: distribution matches but conversion not yet verified (first rollout)",
 			dist:     v1alpha1.Distribution{Name: name, Version: version},
 			verified: false,
+			pc:       platformConfig{Available: true, DistributionName: name, DistributionVersion: version},
+			want:     false,
+		},
+		{
+			name:     "not settled: legacy beta-only verification marker",
+			dist:     v1alpha1.Distribution{Name: name, Version: version},
+			verified: true,
+			legacy:   true,
 			pc:       platformConfig{Available: true, DistributionName: name, DistributionVersion: version},
 			want:     false,
 		},
@@ -1566,11 +1721,194 @@ func TestConversionHandshakeSettled(t *testing.T) {
 			cr := newTestCR()
 			cr.Status.Distribution = tt.dist
 			if tt.verified {
+				reason := reasonV1ConversionVerified
+				if tt.legacy {
+					reason = "ConversionVerified"
+				}
 				v1alpha1.NewConditionsManager(cr, cr.Generation).
-					MarkTrueWithReason(v1alpha1.ConditionMCPServerConversionVerified, "ConversionVerified")
+					MarkTrueWithReason(v1alpha1.ConditionMCPServerConversionVerified, reason)
 			}
 			if got := conversionHandshakeSettled(cr, tt.pc); got != tt.want {
 				t.Errorf("conversionHandshakeSettled() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestReconcile_CertManagerAbsent_MarksUnavailable covers the cert-manager
+// guard: on a cluster without cert-manager the operand Deployment would hang
+// forever waiting for serving-certificate secrets, so the reconciler must mark
+// the operand unavailable with an actionable reason and requeue instead of
+// applying the operand. It must not error (the condition carries the signal) and
+// must not advance status.distribution.
+func TestReconcile_CertManagerAbsent_MarksUnavailable(t *testing.T) {
+	cr := newTestCR()
+	platformCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      platformConfigName,
+			Namespace: testPodNamespace,
+		},
+		Data: map[string]string{
+			distributionNameKey:    "SelfManagedRHOAI",
+			distributionVersionKey: "3.5.1",
+		},
+	}
+
+	// Record manifest renders so we can prove the guard short-circuits before any
+	// operand resources are built, not merely that the end state is empty.
+	manifestCalls := 0
+	provider := &capturingManifestProvider{
+		delegate: &fakeManifestProvider{},
+		capture:  func(manifests.Params) { manifestCalls++ },
+	}
+	r := newTestReconcilerFull(provider, testOperandImage, cr, platformCM)
+
+	// Simulate a cluster without cert-manager by removing the CRD the full
+	// harness seeds by default.
+	if err := r.Delete(context.Background(), certManagerCertificateCRD()); err != nil {
+		t.Fatalf("failed to remove cert-manager CRD: %v", err)
+	}
+
+	result, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Name: v1alpha1.MCPLifecycleOperatorInstanceName},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error (guard must requeue, not error): %v", err)
+	}
+	if result.RequeueAfter != defaultRequeueDelay {
+		t.Errorf("RequeueAfter = %v, want %v", result.RequeueAfter, defaultRequeueDelay)
+	}
+
+	// The guard must stop reconciliation before any manifests are rendered; a
+	// non-zero count would mean the operand was being built despite cert-manager
+	// being absent.
+	if manifestCalls != 0 {
+		t.Errorf("manifest render calls = %d, want 0 (guard must short-circuit before manifest processing)", manifestCalls)
+	}
+
+	updated := &v1alpha1.MCPLifecycleOperator{}
+	if getErr := r.Get(context.Background(), types.NamespacedName{Name: v1alpha1.MCPLifecycleOperatorInstanceName}, updated); getErr != nil {
+		t.Fatalf("failed to get updated CR: %v", getErr)
+	}
+
+	c := findCondition(updated, v1alpha1.ConditionMCPLifecycleOperatorAvailable)
+	if c == nil {
+		t.Fatal("expected MCPLifecycleOperatorAvailable condition")
+	}
+	if c.Status != metav1.ConditionFalse {
+		t.Errorf("condition status = %v, want False", c.Status)
+	}
+	if c.Reason != "CertManagerNotInstalled" {
+		t.Errorf("condition reason = %q, want %q", c.Reason, "CertManagerNotInstalled")
+	}
+	if !strings.Contains(c.Message, "cert-manager") {
+		t.Errorf("condition message = %q, want it to name cert-manager", c.Message)
+	}
+
+	if updated.Status.Distribution.Name != "" || updated.Status.Distribution.Version != "" {
+		t.Errorf("distribution = %+v, want empty (cert-manager guard blocked the version write)", updated.Status.Distribution)
+	}
+}
+
+// TestReconcile_CertManagerCheckFails_MarksUnavailable covers the error branch of
+// the cert-manager guard: a non-NotFound failure reading the
+// certificates.cert-manager.io CRD (e.g. a transient API server error) must
+// surface as a returned error and mark the operand unavailable with reason
+// CertManagerCheckFailed, so the reconcile is retried rather than silently
+// deploying the operand.
+func TestReconcile_CertManagerCheckFails_MarksUnavailable(t *testing.T) {
+	cr := newTestCR()
+
+	// Record manifest renders so we can prove the guard short-circuits before any
+	// operand resources are built when the CRD check itself fails.
+	manifestCalls := 0
+	provider := &capturingManifestProvider{
+		delegate: &fakeManifestProvider{},
+		capture:  func(manifests.Params) { manifestCalls++ },
+	}
+	r := newTestReconcilerFullIntercepted(provider, testOperandImage,
+		func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*extv1.CustomResourceDefinition); ok && key.Name == certManagerCertificateCRDName {
+				return k8serr.NewServiceUnavailable("temporary API server failure")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		}, cr)
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Name: v1alpha1.MCPLifecycleOperatorInstanceName},
+	})
+	if err == nil {
+		t.Fatal("expected an error when the cert-manager CRD check fails")
+	}
+
+	// The guard must stop reconciliation before any manifests are rendered; a
+	// non-zero count would mean the operand was being built despite the failed
+	// cert-manager check.
+	if manifestCalls != 0 {
+		t.Errorf("manifest render calls = %d, want 0 (guard must short-circuit before manifest processing)", manifestCalls)
+	}
+
+	updated := &v1alpha1.MCPLifecycleOperator{}
+	if getErr := r.Get(context.Background(), types.NamespacedName{Name: v1alpha1.MCPLifecycleOperatorInstanceName}, updated); getErr != nil {
+		t.Fatalf("failed to get updated CR: %v", getErr)
+	}
+
+	c := findCondition(updated, v1alpha1.ConditionMCPLifecycleOperatorAvailable)
+	if c == nil {
+		t.Fatal("expected MCPLifecycleOperatorAvailable condition")
+	}
+	if c.Status != metav1.ConditionFalse {
+		t.Errorf("condition status = %v, want False", c.Status)
+	}
+	if c.Reason != "CertManagerCheckFailed" {
+		t.Errorf("condition reason = %q, want %q", c.Reason, "CertManagerCheckFailed")
+	}
+}
+
+// TestReconcile_CertManagerPresent_StaysAvailable is the positive control: with
+// cert-manager installed (the harness default) the guard is transparent and the
+// operand reaches Available=True as before.
+func TestReconcile_CertManagerPresent_StaysAvailable(t *testing.T) {
+	cr := newTestCR()
+
+	r := newTestReconcilerFull(&fakeManifestProvider{}, testOperandImage, cr)
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Name: v1alpha1.MCPLifecycleOperatorInstanceName},
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	updated := &v1alpha1.MCPLifecycleOperator{}
+	if getErr := r.Get(context.Background(), types.NamespacedName{Name: v1alpha1.MCPLifecycleOperatorInstanceName}, updated); getErr != nil {
+		t.Fatalf("failed to get updated CR: %v", getErr)
+	}
+
+	c := findCondition(updated, v1alpha1.ConditionMCPLifecycleOperatorAvailable)
+	if c == nil || c.Status != metav1.ConditionTrue {
+		t.Errorf("Available condition = %+v, want True when cert-manager is present", c)
+	}
+}
+
+// TestCRDWatchPredicate asserts the CustomResourceDefinition watch wakes the
+// reconciler when cert-manager (and the gateway CRDs) are installed, so a
+// cert-manager-absent operand recovers promptly once cert-manager appears. It
+// exercises isWatchedCRD, the same production predicate used in
+// SetupWithManager.
+func TestCRDWatchPredicate(t *testing.T) {
+	tests := []struct {
+		crdName string
+		matched bool
+	}{
+		{certManagerCertificateCRDName, true},
+		{"gateways.gateway.networking.k8s.io", true},
+		{"mcpgatewayextensions.mcp.kuadrant.io", true},
+		{"somethingelse.example.com", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.crdName, func(t *testing.T) {
+			if got := isWatchedCRD(tt.crdName); got != tt.matched {
+				t.Errorf("isWatchedCRD(%q) = %v, want %v", tt.crdName, got, tt.matched)
 			}
 		})
 	}

@@ -87,6 +87,12 @@ const (
 
 	distributionStandalone = "Standalone"
 
+	// certManagerCertificateCRDName is the cert-manager Certificate CRD. The
+	// operand Deployment mounts cert-manager-minted serving certificates
+	// (webhook and metrics) as required volumes, so it can only run on a cluster
+	// where cert-manager serves this API.
+	certManagerCertificateCRDName = "certificates.cert-manager.io"
+
 	// conversionCheckPageLimit bounds each page of the conversion-health LIST so
 	// the check stays cheap even with many stored MCPServer objects.
 	conversionCheckPageLimit int64 = 500
@@ -98,17 +104,25 @@ const (
 	conversionCheckMaxRestarts = 3
 
 	// reasonConversionCheckPending is set on MCPLifecycleOperatorAvailable when
-	// the MCPServer CRD / its v1beta1 version is not served yet (transient).
+	// the MCPServer CRD or a required served version is not ready (transient).
 	reasonConversionCheckPending = "ConversionCheckPending"
-	// reasonConversionCheckFailed is set when listing MCPServers at v1beta1 fails
+	// reasonConversionCheckFailed is set when listing either served version fails
 	// for any other reason, i.e. the conversion webhook is unhealthy.
 	reasonConversionCheckFailed = "ConversionCheckFailed"
+	// A new reason distinguishes this two-version check from the previous
+	// v1beta1-only check, whose durable condition may already be True.
+	reasonV1ConversionVerified = "V1ConversionVerified"
 )
 
-// mcpServerGVR identifies the operand's MCPServer resource at the promoted
-// v1beta1 version. Listing at v1beta1 forces the API server to run the
-// conversion webhook against every stored (v1alpha1) object, so a failing
-// webhook surfaces as a LIST error.
+// MCPServers may still be stored at v1alpha1 or v1beta1 after v1 becomes the
+// storage version. Listing at both served versions exercises conversion for
+// stored objects regardless of which version they were written at.
+var mcpServerV1GVR = schema.GroupVersionResource{
+	Group:    "mcp.x-k8s.io",
+	Version:  "v1",
+	Resource: "mcpservers",
+}
+
 var mcpServerGVR = schema.GroupVersionResource{
 	Group:    "mcp.x-k8s.io",
 	Version:  "v1beta1",
@@ -126,6 +140,11 @@ type platformConfig struct {
 // +kubebuilder:rbac:groups=components.platform.opendatahub.io,resources=mcplifecycleoperators/finalizers,verbs=update
 // +kubebuilder:rbac:groups=apiextensions.k8s.io,resources=customresourcedefinitions,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
+// The operand's ClusterRole grants read access to these workload types for its
+// bring-your-own workload feature. The module operator applies that ClusterRole,
+// so its own ServiceAccount must hold these too (RBAC escalation prevention).
+// +kubebuilder:rbac:groups=apps,resources=daemonsets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=services;serviceaccounts;namespaces,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
@@ -158,7 +177,7 @@ type platformConfig struct {
 // +kubebuilder:rbac:groups=monitoring.coreos.com,resources=servicemonitors,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:urls=/metrics,verbs=get
 // The reconciler drives a StorageVersionMigration to re-encode stored MCPServer
-// objects to v1beta1 (migration.k8s.io, provided on OpenShift by the
+// objects to v1 (migration.k8s.io, provided on OpenShift by the
 // storage-version migrator).
 // +kubebuilder:rbac:groups=migration.k8s.io,resources=storageversionmigrations,verbs=create;delete;get
 
@@ -208,9 +227,46 @@ func (r *MCPLifecycleOperatorReconciler) reconcile(ctx context.Context, cr *v1al
 	pc := r.getPlatformConfig(ctx)
 
 	defer r.updateBaseStatus(cr, cm, pc)
+	// A successful v1beta1-era migration does not prove objects were rewritten
+	// to v1. Clear the legacy success before any gate can return, so observers
+	// cannot mistake it for completion of the new migration.
+	if condition := libconditions.FindStatusCondition(cr, v1alpha1.ConditionMCPServerStorageMigrated); condition != nil &&
+		condition.Status == metav1.ConditionTrue && condition.Reason != reasonStorageMigrationSucceeded {
+		cm.MarkFalse(v1alpha1.ConditionMCPServerStorageMigrated, reasonStorageMigrationPending,
+			"v1 storage migration has not completed")
+	}
 
 	if cr.Spec.ManagementState == platformcommon.Removed {
 		return r.handleRemoved(ctx, cr, cm)
+	}
+
+	// The operand Deployment mounts cert-manager-minted serving certificates
+	// (webhook and metrics) as required volumes, so it cannot become ready on a
+	// cluster where the cert-manager Certificate API is absent. Check for the CRD
+	// up front - before any TLS resolution or manifest rendering - so no expensive
+	// work runs while cert-manager is missing. This guards against cert-manager not
+	// being installed; CRD presence only means the API is registered, not that
+	// cert-manager is healthy or able to issue certificates. The
+	// CustomResourceDefinition watch re-triggers this reconcile once the CRD
+	// appears, so the operand recovers automatically without manual intervention.
+	certManagerAvailable, err := r.crdAvailable(ctx, certManagerCertificateCRDName)
+	if err != nil {
+		cm.MarkFalse(v1alpha1.ConditionMCPLifecycleOperatorAvailable,
+			"CertManagerCheckFailed", fmt.Sprintf("Failed to check cert-manager availability: %v", err))
+		cm.AggregateReady()
+
+		return ctrl.Result{}, fmt.Errorf("checking cert-manager CRD availability: %w", err)
+	}
+	if !certManagerAvailable {
+		log.Info("cert-manager is not installed, deferring operand deployment")
+		cm.MarkFalse(v1alpha1.ConditionMCPLifecycleOperatorAvailable,
+			"CertManagerNotInstalled",
+			"cert-manager is not installed: the operand requires cert-manager (certificates.cert-manager.io) "+
+				"to mint its webhook and metrics serving certificates. Install cert-manager; the operand will "+
+				"deploy automatically once it is available.")
+		cm.AggregateReady()
+
+		return ctrl.Result{RequeueAfter: defaultRequeueDelay}, nil
 	}
 
 	gateways, err := r.discoverMCPGateways(ctx)
@@ -222,7 +278,7 @@ func (r *MCPLifecycleOperatorReconciler) reconcile(ctx context.Context, cr *v1al
 
 	r.tryRegisterGatewayWatches(ctx)
 
-	tlsMinVersion, tlsCipherSuites, tlsGroups, err := fetchTLSConfig(ctx, r.Client)
+	tlsConfig, err := ResolveTLSConfig(ctx, r.Client)
 	if err != nil {
 		cm.MarkFalse(v1alpha1.ConditionMCPLifecycleOperatorAvailable,
 			"TLSConfigFetchFailed", fmt.Sprintf("Failed to fetch TLS config: %v", err))
@@ -230,6 +286,9 @@ func (r *MCPLifecycleOperatorReconciler) reconcile(ctx context.Context, cr *v1al
 
 		return ctrl.Result{}, fmt.Errorf("fetching TLS config: %w", err)
 	}
+	tlsMinVersion := tlsConfig.MinVersion
+	tlsCipherSuites := tlsConfig.CipherSuites
+	tlsGroups := tlsConfig.Groups
 
 	log.V(1).Info("TLS configuration resolved", "minVersion", tlsMinVersion, "groups", tlsGroups)
 
@@ -270,19 +329,22 @@ func (r *MCPLifecycleOperatorReconciler) reconcile(ctx context.Context, cr *v1al
 	}
 
 	if result, ready := r.checkDeploymentsReady(ctx, desired, cm); !ready {
+		if tlsConfig.UsedTransientFallback && result.RequeueAfter == 0 {
+			result.RequeueAfter = defaultRequeueDelay
+		}
 		return result, nil
 	}
 
 	// Gate the platform-version handshake on conversion health: only advance the
-	// recorded version once stored MCPServer objects are convertible to v1beta1.
+	// recorded version once stored MCPServer objects are served at v1 and v1beta1.
 	// Skip the (cluster-wide) MCPServer LIST once the handshake has settled -
 	// i.e. status.distribution already matches the desired platform config AND
 	// this controller has recorded that it verified the conversion - so
 	// steady-state reconciles do not re-run the conversion webhook over every
 	// stored object on each pass. The check re-runs whenever the desired version
 	// moves ahead of the recorded one (the actual upgrade window) or when the
-	// verified marker is absent (a freshly rolled-out controller whose
-	// predecessor advanced status.distribution before this gate existed).
+	// verified marker is absent or has a reason other than
+	// V1ConversionVerified (for example, after a v1beta1-only check).
 	if !conversionHandshakeSettled(cr, pc) {
 		if result, healthy := r.checkConversionHealth(ctx, cm); !healthy {
 			return result, nil
@@ -290,9 +352,9 @@ func (r *MCPLifecycleOperatorReconciler) reconcile(ctx context.Context, cr *v1al
 
 		// Record that THIS controller verified conversion for the desired
 		// version. This durable marker is what lets a later steady-state
-		// reconcile skip the LIST; the previous (ungated) controller never sets
-		// it, so it cannot make us skip the first post-upgrade check.
-		cm.MarkTrueWithReason(v1alpha1.ConditionMCPServerConversionVerified, "ConversionVerified")
+		// reconcile skip the LIST. The versioned reason ensures an older
+		// v1beta1-only marker cannot skip this two-version check.
+		cm.MarkTrueWithReason(v1alpha1.ConditionMCPServerConversionVerified, reasonV1ConversionVerified)
 	}
 
 	cm.MarkTrue(v1alpha1.ConditionMCPLifecycleOperatorAvailable)
@@ -303,13 +365,17 @@ func (r *MCPLifecycleOperatorReconciler) reconcile(ctx context.Context, cr *v1al
 	}
 
 	// Drive the storage-version migration of stored MCPServer objects to
-	// v1beta1. This runs last and is deliberately independent of operand
+	// v1. This runs last and is deliberately independent of operand
 	// readiness: reconcileStorageMigration only sets its own
 	// MCPServerStorageMigrated condition (excluded from AggregateReady) and
 	// never returns an error, so a pending/running/failed migration never
 	// degrades Ready/Degraded. It returns a requeue while the migration is in
 	// progress and zero once it has succeeded.
-	return r.reconcileStorageMigration(ctx, cr, cm), nil
+	result := r.reconcileStorageMigration(ctx, cr, cm)
+	if tlsConfig.UsedTransientFallback && result.RequeueAfter == 0 {
+		result.RequeueAfter = defaultRequeueDelay
+	}
+	return result, nil
 }
 
 // updateBaseStatus is deferred in every reconcile to ensure observedGeneration,
@@ -368,18 +434,16 @@ func (r *MCPLifecycleOperatorReconciler) setDistributionStatus(cr *v1alpha1.MCPL
 // conversionHandshakeSettled reports whether the platform-version handshake has
 // already completed for the desired platform config: the config is available,
 // status.distribution already matches it, AND this controller has recorded the
-// MCPServerConversionVerified marker. The marker is required because
-// status.distribution alone is not durable proof that the conversion was
-// checked: during the rollout that first introduces this gate, the previous
-// (ungated) controller can advance status.distribution to the desired version
-// before this controller runs. Requiring the marker - which only this gated
-// controller ever writes, and only after a passing check - forces the freshly
-// rolled-out controller to run the LIST once before it may skip it.
+// MCPServerConversionVerified marker with the current reason. The reason is
+// required because an earlier controller may have advanced status.distribution
+// and marked the condition True after checking only v1beta1. A freshly rolled
+// out controller must check both served versions before it can skip the lists.
 func conversionHandshakeSettled(cr *v1alpha1.MCPLifecycleOperator, pc platformConfig) bool {
+	verified := libconditions.FindStatusCondition(cr, v1alpha1.ConditionMCPServerConversionVerified)
 	return pc.Available &&
 		cr.Status.Distribution.Name == pc.DistributionName &&
 		cr.Status.Distribution.Version == pc.DistributionVersion &&
-		libconditions.IsStatusConditionTrue(cr, v1alpha1.ConditionMCPServerConversionVerified)
+		verified != nil && verified.Status == metav1.ConditionTrue && verified.Reason == reasonV1ConversionVerified
 }
 
 func (r *MCPLifecycleOperatorReconciler) handleRemoved(ctx context.Context, cr *v1alpha1.MCPLifecycleOperator, cm *v1alpha1.ConditionsManager) (ctrl.Result, error) {
@@ -397,8 +461,8 @@ func (r *MCPLifecycleOperatorReconciler) handleRemoved(ctx context.Context, cr *
 	// operand namespace. The StorageVersionMigration is cluster-scoped and not
 	// carrying that label, so it is invisible to that sweep and would linger on
 	// Removed (its ownerReference only fires on CR deletion, not on Removed).
-	// Delete it explicitly.
-	if err := r.deleteStorageMigration(ctx); err != nil && !k8serr.IsNotFound(err) {
+	// Delete both the current and legacy migration objects explicitly.
+	if err := r.deleteStorageMigrationsOnRemoval(ctx, cr); err != nil {
 		log.Error(err, "Failed to delete the storage-version migration, will retry on next reconcile")
 
 		return ctrl.Result{RequeueAfter: defaultRequeueDelay}, fmt.Errorf("deleting storage-version migration: %w", err)
@@ -474,29 +538,42 @@ func (r *MCPLifecycleOperatorReconciler) checkDeploymentsReady(ctx context.Conte
 	return ctrl.Result{}, true
 }
 
-// checkConversionHealth verifies that already-stored MCPServer objects are
-// convertible under the promoted v1beta1 API by listing them at v1beta1, which
-// forces the API server to run the conversion webhook for each stored object.
+// checkConversionHealth verifies that already-stored MCPServer objects can be
+// served at both v1 and v1beta1. v1alpha1 is no longer served, but objects may
+// still be stored in it and are converted when listed at either served version.
+// Objects stored at v1beta1 require conversion for the v1 list; objects stored
+// at v1 require conversion for the v1beta1 list.
 // It follows the checkDeploymentsReady contract: on a non-healthy outcome it
 // marks MCPLifecycleOperatorAvailable false, aggregates readiness, and returns
 // a requeue result with ready=false so the caller returns (result, nil). A
-// successful list (including an empty one) leaves the condition to the caller's
-// MarkTrue. The list is read-only, spans all namespaces, and is paged; an
+// successful pair of lists (including empty ones) leaves the condition to the
+// caller's MarkTrue. Each list is read-only, spans all namespaces, and is paged; an
 // expired continue token restarts pagination up to conversionCheckMaxRestarts
 // times and then requeues, so a single call always does bounded work regardless
 // of how many MCPServers are stored or how fast they churn.
 func (r *MCPLifecycleOperatorReconciler) checkConversionHealth(ctx context.Context, cm *v1alpha1.ConditionsManager) (ctrl.Result, bool) {
+	for _, gvr := range []schema.GroupVersionResource{mcpServerV1GVR, mcpServerGVR} {
+		if result, healthy := r.checkConversionHealthAtVersion(ctx, cm, gvr); !healthy {
+			return result, false
+		}
+	}
+	return ctrl.Result{}, true
+}
+
+func (r *MCPLifecycleOperatorReconciler) checkConversionHealthAtVersion(
+	ctx context.Context, cm *v1alpha1.ConditionsManager, gvr schema.GroupVersionResource,
+) (ctrl.Result, bool) {
 	log := logf.FromContext(ctx)
 
 	continueToken := ""
 	restarts := 0
 	for {
-		list, err := r.DynamicClient.Resource(mcpServerGVR).List(ctx, metav1.ListOptions{
+		list, err := r.DynamicClient.Resource(gvr).List(ctx, metav1.ListOptions{
 			Limit:    conversionCheckPageLimit,
 			Continue: continueToken,
 		})
 		if err != nil {
-			// The MCPServer CRD or its v1beta1 version may not be served yet
+			// The MCPServer CRD or requested version may not be served yet
 			// (e.g. early in rollout or before conversion-webhook cert injection
 			// completes). The dynamic client issues raw REST calls with no
 			// RESTMapper or scheme, so an unserved resource surfaces as a 404
@@ -507,10 +584,10 @@ func (r *MCPLifecycleOperatorReconciler) checkConversionHealth(ctx context.Conte
 			// disambiguate. Treat it, along with the scheme/mapper variants, as a
 			// transient pending state distinct from a genuine conversion failure.
 			if k8serr.IsNotFound(err) || meta.IsNoMatchError(err) || isNotRegisteredError(err) {
-				log.Info("MCPServer v1beta1 not served, deferring platform-version handshake")
+				log.Info("MCPServer API not served, deferring platform-version handshake", "version", gvr.Version)
 				cm.MarkFalse(v1alpha1.ConditionMCPLifecycleOperatorAvailable,
 					reasonConversionCheckPending,
-					"MCPServer v1beta1 API is not served (CRD absent or v1beta1 not yet served); deferring until the conversion path is ready")
+					fmt.Sprintf("MCPServer CRD absent or %s API not yet served; deferring until the conversion path is ready", gvr.Version))
 				cm.AggregateReady()
 
 				return ctrl.Result{RequeueAfter: defaultRequeueDelay}, false
@@ -542,9 +619,9 @@ func (r *MCPLifecycleOperatorReconciler) checkConversionHealth(ctx context.Conte
 			// Any other error means the conversion webhook could not convert the
 			// stored objects. Surface the raw error so operators can see the
 			// underlying webhook/cert cause, and hold the platform version back.
-			log.Info("MCPServer conversion check failed, not advancing platform version", "error", err.Error())
+			log.Info("MCPServer conversion check failed, not advancing platform version", "version", gvr.Version, "error", err.Error())
 			cm.MarkFalse(v1alpha1.ConditionMCPLifecycleOperatorAvailable,
-				reasonConversionCheckFailed, err.Error())
+				reasonConversionCheckFailed, fmt.Sprintf("MCPServer %s conversion check failed: %v", gvr.Version, err))
 			cm.AggregateReady()
 
 			return ctrl.Result{RequeueAfter: defaultRequeueDelay}, false
@@ -557,6 +634,19 @@ func (r *MCPLifecycleOperatorReconciler) checkConversionHealth(ctx context.Conte
 	}
 
 	return ctrl.Result{}, true
+}
+
+// isNotRegisteredError reports whether the error chain contains a
+// runtime.IsNotRegisteredError, which the dynamic client surfaces for kinds
+// absent from the server's scheme.
+func isNotRegisteredError(err error) bool {
+	for err != nil {
+		if runtime.IsNotRegisteredError(err) {
+			return true
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
 }
 
 func findDeploymentNames(resources []unstructured.Unstructured) []types.NamespacedName {
@@ -684,6 +774,15 @@ func (r *MCPLifecycleOperatorReconciler) patchStatus(ctx context.Context, orig, 
 	return r.Status().Patch(ctx, updated, patch)
 }
 
+// isWatchedCRD reports whether a CustomResourceDefinition name is one the
+// controller watches to re-trigger reconciliation: the gateway CRDs plus the
+// cert-manager Certificate CRD that gates operand deployment.
+func isWatchedCRD(name string) bool {
+	return name == mcpGatewayExtensionCRDName ||
+		name == gatewayCRDName ||
+		name == certManagerCertificateCRDName
+}
+
 // SetupWithManager registers the controller with the manager.
 func (r *MCPLifecycleOperatorReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.enqueueComponentCR = handler.EnqueueRequestsFromMapFunc(func(_ context.Context, _ client.Object) []reconcile.Request {
@@ -700,9 +799,8 @@ func (r *MCPLifecycleOperatorReconciler) SetupWithManager(mgr ctrl.Manager) erro
 		return obj.GetName() == platformConfigName && obj.GetNamespace() == r.PodNamespace
 	})
 
-	gatewayCRDPredicate := predicate.NewPredicateFuncs(func(obj client.Object) bool {
-		name := obj.GetName()
-		return name == "mcpgatewayextensions.mcp.kuadrant.io" || name == "gateways.gateway.networking.k8s.io"
+	crdWatchPredicate := predicate.NewPredicateFuncs(func(obj client.Object) bool {
+		return isWatchedCRD(obj.GetName())
 	})
 
 	b := ctrl.NewControllerManagedBy(mgr).
@@ -715,7 +813,7 @@ func (r *MCPLifecycleOperatorReconciler) SetupWithManager(mgr ctrl.Manager) erro
 		Watches(&rbacv1.ClusterRoleBinding{}, r.enqueueComponentCR, builder.WithPredicates(managedPredicate)).
 		Watches(&rbacv1.Role{}, r.enqueueComponentCR, builder.WithPredicates(managedPredicate)).
 		Watches(&rbacv1.RoleBinding{}, r.enqueueComponentCR, builder.WithPredicates(managedPredicate)).
-		Watches(&extv1.CustomResourceDefinition{}, r.enqueueComponentCR, builder.WithPredicates(predicate.Or(managedPredicate, gatewayCRDPredicate)))
+		Watches(&extv1.CustomResourceDefinition{}, r.enqueueComponentCR, builder.WithPredicates(predicate.Or(managedPredicate, crdWatchPredicate)))
 
 	if isOpenShiftCluster(mgr) {
 		b = b.Watches(&configv1.APIServer{}, r.enqueueComponentCR)

@@ -95,7 +95,7 @@ func TestE2ENetworkPolicyDefaultIngress(t *testing.T) {
 	// network, so they are not subject to NetworkPolicy and the workload stays
 	// Available. The server also reaches Verified without any explicit ingress
 	// source, because the self-peer carries the operator's handshake. As in the
-	// ingressFrom spec, Verified is only surfaced on the v1beta1 representation.
+	// ingressFrom spec, Verified is surfaced on the v1 representation.
 	g.Eventually(func(g Gomega) {
 		deps := &appsv1.DeploymentList{}
 		g.Expect(k8sClient.List(ctx, deps,
@@ -109,7 +109,7 @@ func TestE2ENetworkPolicyDefaultIngress(t *testing.T) {
 	verified := &unstructured.Unstructured{}
 	verified.SetGroupVersionKind(schema.GroupVersionKind{
 		Group:   "mcp.x-k8s.io",
-		Version: "v1beta1",
+		Version: "v1",
 		Kind:    "MCPServer",
 	})
 	g.Eventually(func(g Gomega) {
@@ -172,14 +172,11 @@ func TestE2ENetworkPolicyIngressFrom(t *testing.T) {
 	// path is open: the server still becomes Verified (the operator reached
 	// the endpoint over the open ingress path) and Available.
 	//
-	// The handshake-based Verified condition is only surfaced on the
-	// mcp.x-k8s.io/v1beta1 representation; the deprecated v1alpha1 conversion
-	// drops Verified and renames Available to Ready, so the status is read
-	// via v1beta1 where both conditions are exposed.
+	// The v1 representation surfaces both Verified and Available conditions.
 	verified := &unstructured.Unstructured{}
 	verified.SetGroupVersionKind(schema.GroupVersionKind{
 		Group:   "mcp.x-k8s.io",
-		Version: "v1beta1",
+		Version: "v1",
 		Kind:    "MCPServer",
 	})
 	g.Eventually(func(g Gomega) {
@@ -216,7 +213,7 @@ func conditionStatus(conditions []interface{}, condType string) string {
 	return ""
 }
 
-// newMCPServer builds a minimal v1alpha1 MCPServer. When ingressFrom is non-nil
+// newMCPServer builds a minimal v1 MCPServer. When ingressFrom is non-nil
 // it is set at spec.network.ingressFrom; otherwise no network section is added,
 // which exercises the restricted deny-by-default path.
 func newMCPServer(namespace, name string, ingressFrom []interface{}) *unstructured.Unstructured {
@@ -234,7 +231,7 @@ func newMCPServer(namespace, name string, ingressFrom []interface{}) *unstructur
 	}
 
 	return &unstructured.Unstructured{Object: map[string]interface{}{
-		"apiVersion": "mcp.x-k8s.io/v1alpha1",
+		"apiVersion": "mcp.x-k8s.io/v1",
 		"kind":       "MCPServer",
 		"metadata": map[string]interface{}{
 			"name":      name,
