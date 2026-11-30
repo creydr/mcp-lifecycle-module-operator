@@ -38,11 +38,13 @@ const (
 	// storageMigrationName is the fixed name of the StorageVersionMigration this
 	// operator drives. It matches the vendored reference manifest so an operator
 	// applying it manually and the reconciler converge on the same object.
-	storageMigrationName = "mcpservers-v1beta1"
+	storageMigrationName = "mcpservers-v1"
 
-	reasonStorageMigrationPending   = "StorageMigrationPending"
-	reasonStorageMigrationRunning   = "StorageMigrationRunning"
-	reasonStorageMigrationSucceeded = "StorageMigrationSucceeded"
+	reasonStorageMigrationPending = "StorageMigrationPending"
+	reasonStorageMigrationRunning = "StorageMigrationRunning"
+	// The v1-specific reason prevents a successful v1beta1-era migration from
+	// suppressing the new migration after v1 becomes the storage version.
+	reasonStorageMigrationSucceeded = "V1StorageMigrationSucceeded"
 	reasonStorageMigrationFailed    = "StorageMigrationFailed"
 
 	// Condition types the storage-version migrator sets on the
@@ -60,7 +62,7 @@ const (
 	// storageMigrationPendingMessage is surfaced while the migration.k8s.io API
 	// is not served, so the condition is actionable rather than a hard failure.
 	storageMigrationPendingMessage = "The migration.k8s.io storage-version migrator API is not available yet; " +
-		"install the storage-version migrator to migrate stored MCPServer objects to v1beta1"
+		"install the storage-version migrator to migrate stored MCPServer objects to v1"
 
 	// storageMigrationAttemptAnnotation records how many times this operator has
 	// created the migration. It is carried on the object and threaded through
@@ -86,7 +88,7 @@ var storageVersionMigrationGVR = schema.GroupVersionResource{
 }
 
 // reconcileStorageMigration drives and observes the storage-version migration of
-// stored MCPServer objects to v1beta1. It creates a StorageVersionMigration (at
+// stored MCPServer objects to v1. It creates a StorageVersionMigration (at
 // most once) and maps its outcome onto the standalone MCPServerStorageMigrated
 // condition. It never returns an error and never touches the operand-availability
 // conditions or re-runs AggregateReady: a pending, running, or failed migration
@@ -190,7 +192,7 @@ func (r *MCPLifecycleOperatorReconciler) createStorageMigration(
 		"spec": map[string]interface{}{
 			"resource": map[string]interface{}{
 				"group":    "mcp.x-k8s.io",
-				"version":  "v1beta1",
+				"version":  "v1",
 				"resource": "mcpservers",
 			},
 		},
@@ -292,22 +294,23 @@ func storageMigrationAttempt(obj *unstructured.Unstructured) int {
 	return n
 }
 
-// storageMigrationSettled reports whether the MCPServerStorageMigrated condition
-// is already True, so steady-state reconciles skip all migration.k8s.io API calls.
+// storageMigrationSettled reports whether the v1 migration succeeded, so
+// steady-state reconciles skip all migration.k8s.io API calls. A True marker
+// from the earlier v1beta1 migration does not settle the v1 migration.
 func storageMigrationSettled(cr *v1alpha1.MCPLifecycleOperator) bool {
 	return storageMigrationSucceeded(cr)
 }
 
 // storageMigrationSucceeded reports whether the completion signal is asserted
-// (MCPServerStorageMigrated == True). This is the durable signal the later
-// (out-of-scope, upstream) v1alpha1-removal step gates on: it must proceed only
-// when this is True. The condition is set True exclusively in the Succeeded
+// (MCPServerStorageMigrated == True with the v1 reason). This is the durable
+// signal the later (out-of-scope, upstream) v1alpha1-removal step gates on: it
+// must proceed only when this is True. The condition is set True exclusively in the Succeeded
 // branch of observeStorageMigration, so it can never report complete while the
 // migration is pending, running, or failed.
 func storageMigrationSucceeded(cr *v1alpha1.MCPLifecycleOperator) bool {
 	c := libconditions.FindStatusCondition(cr, v1alpha1.ConditionMCPServerStorageMigrated)
 
-	return c != nil && c.Status == metav1.ConditionTrue
+	return c != nil && c.Status == metav1.ConditionTrue && c.Reason == reasonStorageMigrationSucceeded
 }
 
 // migrationConditionTrue reports whether the migrator's status.conditions holds

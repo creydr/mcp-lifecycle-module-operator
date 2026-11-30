@@ -177,7 +177,7 @@ type platformConfig struct {
 // +kubebuilder:rbac:groups=monitoring.coreos.com,resources=servicemonitors,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:urls=/metrics,verbs=get
 // The reconciler drives a StorageVersionMigration to re-encode stored MCPServer
-// objects to v1beta1 (migration.k8s.io, provided on OpenShift by the
+// objects to v1 (migration.k8s.io, provided on OpenShift by the
 // storage-version migrator).
 // +kubebuilder:rbac:groups=migration.k8s.io,resources=storageversionmigrations,verbs=create;delete;get
 
@@ -357,7 +357,7 @@ func (r *MCPLifecycleOperatorReconciler) reconcile(ctx context.Context, cr *v1al
 	}
 
 	// Drive the storage-version migration of stored MCPServer objects to
-	// v1beta1. This runs last and is deliberately independent of operand
+	// v1. This runs last and is deliberately independent of operand
 	// readiness: reconcileStorageMigration only sets its own
 	// MCPServerStorageMigrated condition (excluded from AggregateReady) and
 	// never returns an error, so a pending/running/failed migration never

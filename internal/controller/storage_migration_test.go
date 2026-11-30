@@ -106,7 +106,7 @@ func newSVM(conditions ...map[string]interface{}) *unstructured.Unstructured {
 		"spec": map[string]interface{}{
 			"resource": map[string]interface{}{
 				"group":    "mcp.x-k8s.io",
-				"version":  "v1beta1",
+				"version":  "v1",
 				"resource": "mcpservers",
 			},
 		},
@@ -200,6 +200,56 @@ func TestReconcileStorageMigration_SettledSkipsAPICalls(t *testing.T) {
 	}
 }
 
+// A v1beta1-era success marker must trigger a new v1 migration without
+// deleting the completed migration for the previous storage version.
+func TestReconcileStorageMigration_LegacySuccessStartsV1Migration(t *testing.T) {
+	old := newSVM(svmCondition(svmConditionSucceeded, "True", ""))
+	old.SetName("mcpservers-v1beta1")
+	if err := unstructured.SetNestedField(old.Object, "v1beta1", "spec", "resource", "version"); err != nil {
+		t.Fatal(err)
+	}
+	dyn := newStorageMigrationDynamicClient(old)
+	cr := newTestCR()
+	cm := v1alpha1.NewConditionsManager(cr, cr.Generation)
+	cm.MarkTrueWithReason(v1alpha1.ConditionMCPServerStorageMigrated, "StorageMigrationSucceeded")
+
+	r := newStorageMigrationReconciler(dyn, true)
+	res := r.reconcileStorageMigration(context.Background(), cr, cm)
+	if res.RequeueAfter != storageMigrationRequeueDelay {
+		t.Errorf("expected requeue for new v1 migration, got %s", res.RequeueAfter)
+	}
+	assertMigrationCondition(t, cr, metav1.ConditionFalse, reasonStorageMigrationRunning)
+	if got := countStorageMigrationVerb(dyn, "create"); got != 1 {
+		t.Errorf("expected one v1 migration create, got %d", got)
+	}
+	if !storageMigrationExists(t, dyn) {
+		t.Error("expected the new v1 migration to exist")
+	}
+	if _, err := dyn.Resource(storageVersionMigrationGVR).Get(context.Background(), old.GetName(), metav1.GetOptions{}); err != nil {
+		t.Errorf("previous v1beta1 migration was removed: %v", err)
+	}
+
+	newMigration, err := dyn.Resource(storageVersionMigrationGVR).Get(context.Background(), storageMigrationName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unstructured.SetNestedSlice(newMigration.Object,
+		[]interface{}{svmCondition(svmConditionSucceeded, "True", "")}, "status", "conditions"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dyn.Resource(storageVersionMigrationGVR).Update(context.Background(), newMigration, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	res = r.reconcileStorageMigration(context.Background(), cr, cm)
+	if res.RequeueAfter != 0 {
+		t.Errorf("completed v1 migration should not requeue, got %s", res.RequeueAfter)
+	}
+	assertMigrationCondition(t, cr, metav1.ConditionTrue, reasonStorageMigrationSucceeded)
+	if !storageMigrationSettled(cr) {
+		t.Error("v1 migration should be settled after the new migration succeeds")
+	}
+}
+
 // C3: the migration is absent -> create it (owned by the CR) and report Running
 // with a requeue.
 func TestReconcileStorageMigration_CreatesWhenAbsent(t *testing.T) {
@@ -221,7 +271,7 @@ func TestReconcileStorageMigration_CreatesWhenAbsent(t *testing.T) {
 		t.Fatalf("expected StorageVersionMigration to have been created: %v", err)
 	}
 	spec, _, _ := unstructured.NestedMap(got.Object, "spec", "resource")
-	if spec["group"] != "mcp.x-k8s.io" || spec["version"] != "v1beta1" || spec["resource"] != "mcpservers" {
+	if spec["group"] != "mcp.x-k8s.io" || spec["version"] != "v1" || spec["resource"] != "mcpservers" {
 		t.Errorf("unexpected spec.resource: %v", spec)
 	}
 
@@ -428,6 +478,9 @@ func TestStorageMigrationSucceeded_OnlyOnSuccess(t *testing.T) {
 		{"succeeded", func(cm *v1alpha1.ConditionsManager) {
 			cm.MarkTrueWithReason(v1alpha1.ConditionMCPServerStorageMigrated, reasonStorageMigrationSucceeded)
 		}, true},
+		{"legacy v1beta1 success", func(cm *v1alpha1.ConditionsManager) {
+			cm.MarkTrueWithReason(v1alpha1.ConditionMCPServerStorageMigrated, "StorageMigrationSucceeded")
+		}, false},
 	}
 
 	for _, tc := range cases {
