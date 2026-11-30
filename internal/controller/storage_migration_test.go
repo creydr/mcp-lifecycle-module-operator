@@ -278,11 +278,25 @@ func TestDeleteStorageMigrationsOnRemoval(t *testing.T) {
 	cr.UID = "cr-uid"
 	owner := *metav1.NewControllerRef(cr, v1alpha1.GroupVersion.WithKind("MCPLifecycleOperator"))
 	current := newSVM()
+	current.SetUID(types.UID("v1-migration-uid"))
 	current.SetOwnerReferences([]metav1.OwnerReference{owner})
 	legacy := newSVM()
 	legacy.SetName(legacyStorageMigrationName)
+	legacy.SetUID(types.UID("v1beta1-migration-uid"))
 	legacy.SetOwnerReferences([]metav1.OwnerReference{owner})
 	dyn := newStorageMigrationDynamicClient(current, legacy)
+	wantUIDs := map[string]types.UID{
+		storageMigrationName:       current.GetUID(),
+		legacyStorageMigrationName: legacy.GetUID(),
+	}
+	dyn.PrependReactor("delete", "storageversionmigrations", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		deletion := action.(clienttesting.DeleteAction)
+		preconditions := deletion.GetDeleteOptions().Preconditions
+		if preconditions == nil || preconditions.UID == nil || *preconditions.UID != wantUIDs[deletion.GetName()] {
+			t.Errorf("delete of %s did not require its inspected UID", deletion.GetName())
+		}
+		return false, nil, nil
+	})
 	r := newStorageMigrationReconciler(dyn, true)
 
 	if err := r.deleteStorageMigrationsOnRemoval(context.Background(), cr); err != nil {

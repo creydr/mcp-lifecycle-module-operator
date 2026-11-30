@@ -330,7 +330,10 @@ func (r *MCPLifecycleOperatorReconciler) deleteStorageMigrationsOnRemoval(ctx co
 		if owner == nil || owner.UID != cr.UID {
 			continue
 		}
-		if err := r.deleteStorageMigrationByName(ctx, name); err != nil && !k8serr.IsNotFound(err) {
+		// A same-name replacement after the Get must not be deleted.
+		uid := obj.GetUID()
+		if err := r.DynamicClient.Resource(storageVersionMigrationGVR).Delete(ctx, name,
+			metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}); err != nil && !k8serr.IsNotFound(err) {
 			errs = append(errs, fmt.Errorf("deleting %s: %w", name, err))
 		}
 	}
