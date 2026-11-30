@@ -39,6 +39,8 @@ const (
 	// operator drives. It matches the vendored reference manifest so an operator
 	// applying it manually and the reconciler converge on the same object.
 	storageMigrationName = "mcpservers-v1"
+	// Previous releases created this migration; Removed must clean it up too.
+	legacyStorageMigrationName = "mcpservers-v1beta1"
 
 	reasonStorageMigrationPending = "StorageMigrationPending"
 	reasonStorageMigrationRunning = "StorageMigrationRunning"
@@ -273,8 +275,23 @@ func (r *MCPLifecycleOperatorReconciler) observeStorageMigration(
 // deleteStorageMigration removes the StorageVersionMigration so the next
 // reconcile can recreate a fresh one.
 func (r *MCPLifecycleOperatorReconciler) deleteStorageMigration(ctx context.Context) error {
+	return r.deleteStorageMigrationByName(ctx, storageMigrationName)
+}
+
+func (r *MCPLifecycleOperatorReconciler) deleteStorageMigrationByName(ctx context.Context, name string) error {
 	return r.DynamicClient.Resource(storageVersionMigrationGVR).
-		Delete(ctx, storageMigrationName, metav1.DeleteOptions{})
+		Delete(ctx, name, metav1.DeleteOptions{})
+}
+
+// deleteStorageMigrationsOnRemoval cleans up both generations. Normal
+// reconciliation and failed-migration retries operate only on the v1 object.
+func (r *MCPLifecycleOperatorReconciler) deleteStorageMigrationsOnRemoval(ctx context.Context) error {
+	for _, name := range []string{storageMigrationName, legacyStorageMigrationName} {
+		if err := r.deleteStorageMigrationByName(ctx, name); err != nil && !k8serr.IsNotFound(err) {
+			return fmt.Errorf("deleting %s: %w", name, err)
+		}
+	}
+	return nil
 }
 
 // storageMigrationAttempt reads the attempt counter this operator stamped on the

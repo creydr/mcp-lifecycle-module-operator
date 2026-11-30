@@ -250,6 +250,26 @@ func TestReconcileStorageMigration_LegacySuccessStartsV1Migration(t *testing.T) 
 	}
 }
 
+func TestDeleteStorageMigrationsOnRemoval(t *testing.T) {
+	legacy := newSVM()
+	legacy.SetName(legacyStorageMigrationName)
+	dyn := newStorageMigrationDynamicClient(newSVM(), legacy)
+	r := newStorageMigrationReconciler(dyn, true)
+
+	if err := r.deleteStorageMigrationsOnRemoval(context.Background()); err != nil {
+		t.Fatalf("removing migrations: %v", err)
+	}
+	for _, name := range []string{storageMigrationName, legacyStorageMigrationName} {
+		_, err := dyn.Resource(storageVersionMigrationGVR).Get(context.Background(), name, metav1.GetOptions{})
+		if !k8serr.IsNotFound(err) {
+			t.Errorf("migration %s still exists or get failed unexpectedly: %v", name, err)
+		}
+	}
+	if err := r.deleteStorageMigrationsOnRemoval(context.Background()); err != nil {
+		t.Errorf("repeated removal should tolerate missing migrations: %v", err)
+	}
+}
+
 // C3: the migration is absent -> create it (owned by the CR) and report Running
 // with a requeue.
 func TestReconcileStorageMigration_CreatesWhenAbsent(t *testing.T) {

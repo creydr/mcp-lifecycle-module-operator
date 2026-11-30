@@ -453,8 +453,8 @@ func (r *MCPLifecycleOperatorReconciler) handleRemoved(ctx context.Context, cr *
 	// operand namespace. The StorageVersionMigration is cluster-scoped and not
 	// carrying that label, so it is invisible to that sweep and would linger on
 	// Removed (its ownerReference only fires on CR deletion, not on Removed).
-	// Delete it explicitly.
-	if err := r.deleteStorageMigration(ctx); err != nil && !k8serr.IsNotFound(err) {
+	// Delete both the current and legacy migration objects explicitly.
+	if err := r.deleteStorageMigrationsOnRemoval(ctx); err != nil {
 		log.Error(err, "Failed to delete the storage-version migration, will retry on next reconcile")
 
 		return ctrl.Result{RequeueAfter: defaultRequeueDelay}, fmt.Errorf("deleting storage-version migration: %w", err)
