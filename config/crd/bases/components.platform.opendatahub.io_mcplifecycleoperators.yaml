@@ -106,12 +106,13 @@ spec:
                       type: object
                     guardrails:
                       description: |-
-                        Guardrails describes the guardrails state. Nil when the MCPGatewayExtension
-                        has no GuardrailsResolved condition (i.e. no guardrails are configured).
+                        Guardrails describes the guardrails state. Nil when no GuardrailsResolved
+                        condition has been reported on the MCPGatewayExtension.
                       properties:
                         message:
                           description: Message is the human-readable message from
                             the GuardrailsResolved condition.
+                          maxLength: 32768
                           type: string
                         resolved:
                           description: Resolved indicates whether the GuardrailsResolved
