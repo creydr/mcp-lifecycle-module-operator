@@ -5,6 +5,8 @@ FROM registry.access.redhat.com/ubi9/go-toolset@sha256:e4d929b06a0eb3388e3cd3ffa
 
 ARG TARGETOS
 ARG TARGETARCH
+ARG MCPLO_REF=""
+ARG MCPLO_OPERAND_IMAGE=""
 
 WORKDIR /workspace
 
@@ -15,6 +17,15 @@ USER root
 
 # Enable strict FIPS runtime support during build
 ENV GOEXPERIMENT=strictfipsruntime
+
+# When MCPLO_REF is set, regenerate operand manifests from the given source
+# commit and image. Used by MCPLO's ITS pipeline to build a module operator
+# that embeds the PR's manifests. No-op for regular builds.
+RUN if [ -n "${MCPLO_REF}" ]; then \
+      MCPLO_REF="${MCPLO_REF}" MCPLO_OPERAND_IMAGE="${MCPLO_OPERAND_IMAGE}" \
+      make update-operand-manifests; \
+    fi
+
 # Build the manager binary
 RUN make build GO_BUILD_ENV="GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH}"
 

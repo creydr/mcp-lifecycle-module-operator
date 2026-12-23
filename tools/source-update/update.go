@@ -172,9 +172,14 @@ func update(root, ref string) error {
 	if originCommit != commit {
 		return fmt.Errorf("module %s@%s resolved to source %s", fork, commit, originCommit)
 	}
-	selectedImage, err := resolveImage(originCommit)
-	if err != nil {
-		return err
+	var selectedImage string
+	if envImage := os.Getenv("MCPLO_OPERAND_IMAGE"); envImage != "" {
+		selectedImage = envImage
+	} else {
+		selectedImage, err = resolveImage(originCommit)
+		if err != nil {
+			return err
+		}
 	}
 	generated := filepath.Join(stage, "generated")
 	configStage, installerStage, err := generateOutputs(originCommit, selectedImage, generated)

@@ -134,9 +134,13 @@ func generate(commit, image, stage string) (string, string, error) {
 }
 
 func generatorMakeArgs(source string) []string {
+	makefile := "Makefile-ocp.mk"
+	if _, err := os.Stat(filepath.Join(source, makefile)); err != nil {
+		makefile = "Makefile"
+	}
 	toolDir := filepath.Join(source, "bin")
 	return []string{
-		"-C", source, "-f", "Makefile-ocp.mk", "manifests", "generate", "kustomize",
+		"-C", source, "-f", makefile, "manifests", "generate", "kustomize",
 		"LOCALBIN=" + toolDir,
 		"KUSTOMIZE=" + filepath.Join(toolDir, "kustomize"),
 		"CONTROLLER_GEN=" + filepath.Join(toolDir, "controller-gen"),

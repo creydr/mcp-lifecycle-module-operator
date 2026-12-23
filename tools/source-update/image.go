@@ -50,7 +50,13 @@ func validateImagePin(record imagePinRecord) error {
 
 func validImageReference(image string) bool {
 	repository, digest, ok := strings.Cut(image, "@")
-	return ok && repository == imageRepository && digestPattern.MatchString(digest)
+	if !ok || !digestPattern.MatchString(digest) {
+		return false
+	}
+	if os.Getenv("MCPLO_OPERAND_IMAGE") != "" {
+		return repository != ""
+	}
+	return repository == imageRepository
 }
 
 func readImagePin(filename string) (imagePinRecord, error) {
